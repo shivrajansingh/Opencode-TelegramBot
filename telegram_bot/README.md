@@ -5,6 +5,30 @@ plus text/voice round trips with a local opencode server (Phase 3).
 Project-level configuration lives at the repository root; this directory is an
 importable package.
 
+## Cross-session inbox
+
+Enable SESSION_INBOX=true on a personal server and restart the bot. This feature is off by default.
+
+The default server sends explicit OpenCode question forms and permissions to the
+configured admin's private chat, even for sessions opened in other projects.
+This exposes titles, directory names, questions and command details to Telegram.
+Use a dedicated personal server. Sessions currently assigned to another Telegram
+user keep the old routing. Do not mix confidential projects into this server.
+
+Tap a choice, or use Telegram Reply on the exact question for custom text.
+For multiselect, tap each option then Submit selected. Permissions allow once
+or reject. Long or incomplete details require review in Kitty. Ordinary unquoted
+messages still use the selected session. No automatic approval is performed.
+Use /waiting to request fresh cards. Earlier buttons expire after a restart.
+Partial answers to a multi-field form are in memory until final submission.
+An event stream plus a 10-second pending-list check handles missed notifications.
+Ordinary prose and terminal stdin prompts are outside this integration.
+
+The dashboard and bot must be restarted after editing Python source. Keep
+credentials in the existing user config directory and leave the checkout free
+of .env files. Use uv tool install --python 3.14 --force --editable . after
+changing dependencies.
+
 ## Setup
 
 From the repository root (PowerShell):
@@ -417,3 +441,29 @@ Tests use fakes and `httpx.MockTransport`; they never make network calls.
 - `opencode_client/` - async HTTP/SSE client for the local opencode server.
 
 All are importable from the repository root and wired into the bot.
+
+## Persistent session watches
+
+The private admin chat follows completed assistant text on the configured
+default server. On first startup, the selected session starts at the latest
+completed message. Selecting or creating a session in Telegram also subscribes
+it. Switching sessions leaves earlier watches active.
+
+- /watch subscribes the selected session. /watch ses_... works without switching.
+- /watchlist lists subscriptions with their IDs.
+- /unwatch or /unwatch ses_... pauses updates across restarts and selections.
+  Explicit /watch resumes from the current point. Permission cards are independent.
+- /catchup polls watches immediately. /catchup last deliberately replays the
+  latest completed response or failure from the selected session's last 200 messages.
+
+The worker scans every ten seconds and pages back to each saved message ID.
+It stores the owner, server URL, session ID, label, delivery position, chunk
+offset and direct-reply IDs in SQLite. It does not store response bodies.
+Text already sent as a direct reply is skipped. A crash between Telegram
+accepting a send and the SQLite commit can duplicate the last delivery.
+A missing checkpoint pauses the watch instead of replaying the archive.
+If a foreground Telegram request is in flight, its watch waits for that reply
+to finish. Other watches continue. No raw tools, shell output or reasoning
+parts are forwarded. Assistant text can still contain sensitive information.
+Only enable watches for projects suitable for Telegram. There is no alert
+for a background command that exits without an assistant response or failed turn.

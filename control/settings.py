@@ -154,6 +154,16 @@ FIELDS: tuple[Field, ...] = (
         secret=True,
         help="Only needed when the panel should manage the tunnel.",
     ),
+    Field("SESSION_INBOX", "Private admin inbox for all local sessions", "Advanced",
+          kind="choice", default="false", choices=("true", "false"),
+          help="For personal servers only. Sends project names, requests and watched replies to Telegram."),
+    Field("BOT_AUTO_START", "Start bot when panel starts", "Advanced",
+          kind="choice", default="true", choices=("true", "false"),
+          help="Manual Stop survives login. Click Start to resume."),
+    Field("BOT_AUTO_RESTART", "Restart bot after unexpected exit", "Advanced",
+          kind="choice", default="true", choices=("true", "false")),
+    Field("BOT_RESTART_DELAY", "Initial retry delay (seconds)", "Advanced",
+          kind="int", default="15", help="Doubles on repeated failures, up to 300 seconds."),
     Field("DB_PATH", "Database path", "Advanced", kind="path"),
     Field("MEDIA_DIR", "Media directory", "Advanced", kind="path"),
     Field(
@@ -335,6 +345,13 @@ def validate(values: Mapping[str, str]) -> tuple[list[str], list[str]]:
             raise ValueError
     except ValueError:
         errors.append("Prompt timeout must be a positive number.")
+
+    for key in ("BOT_AUTO_START", "BOT_AUTO_RESTART"):
+        if values.get(key, "true").strip().lower() not in ("true", "false"):
+            errors.append(f"{key} must be true or false.")
+    delay = _as_int(values.get("BOT_RESTART_DELAY", "15"))
+    if delay is None or not 1 <= delay <= 300:
+        errors.append("Bot restart delay must be between 1 and 300 seconds.")
 
     max_mb = _as_int(values.get("MEDIA_MAX_MB", "20"))
     if max_mb is None or max_mb <= 0:

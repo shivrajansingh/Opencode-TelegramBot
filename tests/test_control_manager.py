@@ -626,3 +626,118 @@ def test_start_bot_reports_bad_credentials_without_waiting(monkeypatch, tmp_path
     else:
         raise AssertionError("expected ManagerError")
     assert len(calls) == 1
+
+
+def test_supervisor_backoff_and_stable_reset(monkeypatch):
+    write_settings()
+    now = [0]
+    monkeypatch.setattr(manager.time, "monotonic", lambda: now[0])
+    children = []
+
+    def spawn(*args, **kwargs):
+        children.append(FakeProcess(exit_code=1))
+        return children[-1]
+
+    m = make_manager(popen=spawn)
+    m._tick()
+    assert len(children) == 1
+    for wait in (15, 30, 60, 120, 240, 300, 300):
+        children[-1].alive = False
+        m.snapshot()  # A GUI poll may observe the crash before the supervisor.
+        m._tick()
+        assert m._retry_at == now[0] + wait
+        now[0] += wait - 1
+        m._tick()
+        assert not children[-1].alive
+        now[0] += 1
+        m._tick()
+        assert children[-1].alive
+    now[0] += 121
+    m._tick()
+    children[-1].alive = False
+    m._tick()
+    assert m._retry_at == now[0] + 15
+
+
+def test_supervisor_pause_survives_login_not_shutdown(monkeypatch):
+    write_settings()
+    monkeypatch.setattr(manager.Manager, "_terminate_pid_tree", lambda self, pid: None)
+    a = make_manager(popen=make_popen(FakeProcess()))
+    a._tick()
+    a.stop_bot()
+    a.shutdown()
+    b = make_manager(popen=make_popen(FakeProcess()))
+    b._tick()
+    assert b._process is None
+    b.start_bot()
+    b.shutdown()
+    c = make_manager(popen=make_popen(FakeProcess()))
+    c._tick()
+    assert c._process is not None
+    c.shutdown()
+
+
+def test_supervisor_disabled_and_manual_start():
+    write_settings(BOT_AUTO_START="false", BOT_AUTO_RESTART="false")
+    p = FakeProcess()
+    m = make_manager(popen=make_popen(p))
+    m._tick()
+    assert m._process is None
+    m.start_bot()
+    p.alive = False
+    m._tick()
+    assert not m._wanted and m._retry_at is None
+
+
+def test_supervisor_retries_unavailable_server(monkeypatch):
+    write_settings()
+    m = make_manager(probe=make_probe((None, None)), which=lambda name: None,
+                     popen=make_popen(FakeProcess()))
+    m._tick()
+    assert m._process is None
+    m._tick()
+    assert m._retry_at is not None
+    m._probe = healthy_probe()
+    m._retry_at = 0
+    m._tick()
+    assert m._process is not None
+
+
+def test_supervisor_waits_for_configuration_and_stop_cancels_retry():
+    p = FakeProcess()
+    m = make_manager(popen=make_popen(p))
+    m._tick()
+    assert m._process is None
+    write_settings()
+    m._tick()
+    assert m._process is p
+    p.alive = False
+    m._tick()
+    m.stop_bot()
+    m._tick()
+    assert m._retry_at is None and m._process is None
+
+
+def test_live_supervisor_replaces_crashed_child(monkeypatch):
+    import time
+    write_settings(BOT_RESTART_DELAY="1")
+    monkeypatch.setattr(paths, "bot_command",
+                        lambda: [sys.executable, "-c", "import time; time.sleep(60)"])
+    m = make_manager()
+    def await_child(previous):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            proc = m._process
+            if proc is not None and proc is not previous and proc.poll() is None:
+                return proc
+            time.sleep(.05)
+        pytest.fail("No supervised child")
+    try:
+        m.supervise()
+        first = await_child(None)
+        first.kill()
+        second = await_child(first)
+        assert second.pid != first.pid
+    finally:
+        m.shutdown()
+    assert second.poll() is not None and not m._worker.is_alive()

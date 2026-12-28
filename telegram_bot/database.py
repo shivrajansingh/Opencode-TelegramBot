@@ -28,6 +28,18 @@ CREATE TABLE IF NOT EXISTS users (
     updated_at       TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS session_watches (
+    owner INTEGER NOT NULL,
+    base TEXT NOT NULL,
+    sid TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    title TEXT NOT NULL DEFAULT '',
+    anchor TEXT NOT NULL DEFAULT '',
+    direct_ids TEXT NOT NULL DEFAULT '[]',
+    offset_chars INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (owner,base,sid)
+);
+
 CREATE TABLE IF NOT EXISTS opencode_sessions (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id    INTEGER NOT NULL UNIQUE REFERENCES users(id),

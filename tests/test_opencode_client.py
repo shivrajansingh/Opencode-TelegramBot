@@ -523,6 +523,7 @@ async def test_send_prompt_switches_model_agent_waits_and_extracts_text(tmp_path
     assert captured["calls"] == [
         ("POST", "/api/session/ses_1/model"),
         ("POST", "/api/session/ses_1/agent"),
+        ("GET", "/api/session/ses_1/message"),
         ("POST", "/api/session/ses_1/prompt"),
         ("POST", "/api/experimental/session/ses_1/wait"),
         ("GET", "/api/session/ses_1/message"),
@@ -537,6 +538,7 @@ async def test_send_prompt_without_agent_or_model_skips_switches(tmp_path):
     await oc.send_prompt("ses_1", "hi")
 
     assert captured["calls"] == [
+        ("GET", "/api/session/ses_1/message"),
         ("POST", "/api/session/ses_1/prompt"),
         ("POST", "/api/experimental/session/ses_1/wait"),
         ("GET", "/api/session/ses_1/message"),
@@ -582,7 +584,7 @@ async def test_compact_session_posts(tmp_path):
 async def test_list_messages_returns_data(tmp_path):
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/api/session/ses_1/message"
-        assert request.url.params.get("order") == "asc"
+        assert request.url.params.get("order") == "desc"
         return _json_response({"data": [{"id": "m1"}], "cursor": {}})
 
     assert await _make(handler, tmp_path).list_messages("ses_1") == [{"id": "m1"}]
