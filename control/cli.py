@@ -8,6 +8,7 @@ running Python scripts that do not exist inside a onefile bundle.
 from __future__ import annotations
 
 import argparse
+import httpx
 import json
 import os
 import sys
@@ -131,7 +132,28 @@ def _cmd_send_media(args: argparse.Namespace) -> int:
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
-    snapshot = Manager().snapshot()
+    port = args.port or paths.default_port()
+    token = api.admin_token(create=False)
+    snapshot = None
+    if token:
+        try:
+            with httpx.Client(trust_env=False, follow_redirects=False, timeout=8) as client:
+                base = f"http://127.0.0.1:{port}"
+                health = client.get(base + "/api/health")
+                health.raise_for_status()
+                if health.json().get("ok") is not True:
+                    raise ValueError("unexpected health response")
+                response = client.get(base + "/api/status", headers={"Cookie": f"{api.COOKIE_NAME}={token}"})
+                response.raise_for_status()
+                data = response.json()
+                if not isinstance(data, dict) or not isinstance(data.get("bot"), dict):
+                    raise ValueError("invalid panel snapshot")
+                snapshot = data
+        except (httpx.HTTPError, ValueError, AttributeError):
+            pass
+    if snapshot is None:
+        snapshot = Manager().snapshot()
+        snapshot["bot"] = {"status": "unknown", "detail": f"Cannot verify panel status on port {port}."}
     if args.json:
         print(json.dumps(snapshot, indent=2, default=str))
         return 0
@@ -335,6 +357,7 @@ def build_parser() -> argparse.ArgumentParser:
     media.set_defaults(func=_cmd_send_media)
 
     status = sub.add_parser("status", help="show opencode and bot status")
+    status.add_argument("--port", type=int, default=None)
     status.add_argument("--json", action="store_true")
     status.set_defaults(func=_cmd_status)
 

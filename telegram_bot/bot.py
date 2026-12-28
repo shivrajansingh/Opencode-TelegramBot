@@ -23,7 +23,7 @@ from telegram.ext import (
 
 import config
 from opencode_client import OpenCodeClient
-from telegram_bot import database, handlers, opencode_setup, storage
+from telegram_bot import database, handlers, inbox, opencode_setup, storage, watches
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +33,11 @@ EVENT_DIR_REFRESH_INTERVAL = 10.0
 BOT_COMMANDS = [
     BotCommand("start", "Start the bot"),
     BotCommand("help", "Show available commands"),
+    BotCommand("watch", "Watch current session or a supplied session ID"),
+    BotCommand("unwatch", "Pause updates for a session"),
+    BotCommand("watchlist", "Show watched sessions"),
+    BotCommand("catchup", "Check missed updates or use /catchup last"),
+    BotCommand("waiting", "Show pending requests across Kitty sessions"),
     BotCommand("new", "Start a fresh opencode session"),
     BotCommand("voice", "Show voice mode (/voice on | off)"),
     BotCommand("stop", "Stop the running opencode request"),
@@ -80,6 +85,11 @@ async def _listen_events(application: Application, base_url: str) -> None:
     while True:
         try:
             async for event in client.stream_events():
+                if ("inbox" in application.bot_data and client is application.bot_data["opencode"]
+                        and event.get("type") in inbox.EVENTS):
+                    application.bot_data["refresh_events"].set()
+                    if await application.bot_data["inbox"].event(event):
+                        continue
                 await handlers.handle_event(
                     event, bot=application.bot, client=client
                 )
@@ -133,6 +143,8 @@ async def _supervise_events(application: Application) -> None:
     while True:
         try:
             reconcile_event_tasks(application, desired_event_subscriptions())
+            if "inbox" in application.bot_data:
+                await application.bot_data["inbox"].refresh()
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -165,6 +177,11 @@ async def post_init(application: Application) -> None:
     except Exception:
         logger.exception("opencode setup install failed")
     application.bot_data["opencode"] = OpenCodeClient()
+    if config.SESSION_INBOX:
+        application.bot_data["inbox"] = inbox.Inbox(application.bot, application.bot_data["opencode"])
+        watcher = watches.Watches(application.bot, application.bot_data["opencode"])
+        application.bot_data["watches"] = watcher
+        application.bot_data["watch_task"] = asyncio.create_task(watcher.run(), name="session-watches")
     application.bot_data["opencode_clients"] = {}
     application.bot_data["user_locks"] = handlers.USER_LOCKS
     application.bot_data["refresh_events"] = asyncio.Event()
@@ -176,12 +193,15 @@ async def post_init(application: Application) -> None:
         handlers.reconcile_questions(application),
         name="opencode-question-reconcile",
     )
-    await application.bot.set_my_commands(BOT_COMMANDS)
+    extra = {"watch", "unwatch", "watchlist", "catchup", "waiting"}
+    await application.bot.set_my_commands([cmd for cmd in BOT_COMMANDS
+                                           if config.SESSION_INBOX or cmd.command not in extra])
     logger.info("Bot started")
 
 
 async def post_shutdown(application: Application) -> None:
     for key, label in (
+        ("watch_task", "session watches"),
         ("sse_supervisor", "event supervisor"),
         ("reconcile_task", "question reconciler"),
     ):
@@ -223,7 +243,7 @@ async def post_shutdown(application: Application) -> None:
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     logger.error(
         "Update %s caused error %s",
-        update,
+        getattr(update, "update_id", None),
         context.error,
         exc_info=context.error,
     )
@@ -241,6 +261,11 @@ def build_application() -> Application:
     application.add_handler(
         MessageHandler(filters.ALL, handlers.guard_unauthenticated), group=-1
     )
+    if config.SESSION_INBOX:
+        for name in ("watch", "unwatch", "watchlist", "catchup"):
+            application.add_handler(CommandHandler(name, watches.command))
+        application.add_handler(CommandHandler("waiting", inbox.waiting))
+        application.add_handler(CallbackQueryHandler(inbox.callback, pattern=r"^ki:"))
     application.add_handler(CommandHandler("start", handlers.start))
     application.add_handler(CommandHandler("help", handlers.help_command))
     application.add_handler(CommandHandler("id", handlers.id_command))

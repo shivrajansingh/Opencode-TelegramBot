@@ -102,6 +102,17 @@ class Manager:
         self._detail = ""
         self._cancel_start = False
         self._opencode_detail = ""
+        self._lifecycle = threading.RLock()
+        self._closing = threading.Event()
+        self._worker = None
+        self._wanted = None
+        self._retry_at = None
+        self._failures = 0
+        self._running_since = None
+
+    @property
+    def _pause(self) -> Path:
+        return paths.config_dir() / "bot.paused"
 
     def snapshot(self) -> dict:
         try:
@@ -120,7 +131,86 @@ class Manager:
             logger.exception("Could not build a status snapshot")
             return self._fallback_snapshot(str(exc))
 
+    def supervise(self) -> None:
+        """Run only inside the dashboard, never in short-lived CLI managers."""
+        with self._lifecycle:
+            if self._worker is not None:
+                return
+            self._worker = threading.Thread(target=self._watch, name="ocv-supervisor", daemon=True)
+            self._worker.start()
+
+    def _watch(self) -> None:
+        # Give an orphaned poller's two-second parent watchdog time to exit.
+        if self._closing.wait(3):
+            return
+        while not self._closing.is_set():
+            try:
+                self._tick()
+            except Exception:
+                logger.exception("Bot supervisor failed")
+                self._closing.wait(10)
+            self._closing.wait(1)
+
+    def _tick(self) -> None:
+        with self._lifecycle:
+            if self._closing.is_set() or self._wanted is False:
+                return
+            self._reconcile()
+            now = time.monotonic()
+            with self._lock:
+                if self._process is not None:
+                    if self._running_since is not None and now - self._running_since >= 120:
+                        self._failures = 0
+                    return
+            values = self._values()
+            if self._wanted is None:
+                if self._pause.exists():
+                    self._wanted = False
+                    self._set_detail("Manually paused. Click Start to resume.")
+                    return
+                if values["BOT_AUTO_START"].lower() != "true":
+                    self._wanted = False
+                    return
+                if settings.missing_required(values):
+                    self._set_detail("Waiting for valid bot settings.")
+                    return
+                self._wanted = True
+            else:
+                if values["BOT_AUTO_RESTART"].lower() != "true":
+                    self._wanted = False
+                    self._retry_at = None
+                    self._set_detail("Automatic restart disabled. Click Start to resume.")
+                    return
+                if settings.missing_required(values):
+                    self._set_detail("Waiting for valid bot settings.")
+                    return
+                if self._retry_at is None:
+                    delay = min(300, int(values["BOT_RESTART_DELAY"]) * 2 ** min(self._failures, 9))
+                    self._failures = min(self._failures + 1, 9)
+                    self._retry_at = now + delay
+                    logger.warning("Bot stopped unexpectedly or failed to start. Retrying in %ds", delay)
+                if now < self._retry_at:
+                    with self._lock:
+                        self._status = "error"
+                        self._detail = f"Retry in {int(self._retry_at-now+0.99)}s. Stop to pause."
+                    return
+            self._retry_at = None
+            try:
+                self._start_child()
+            except ManagerError as exc:
+                logger.warning("Automatic bot start failed: %s", exc)
+
     def start_bot(self) -> dict:
+        with self._lifecycle:
+            if self._closing.is_set():
+                raise ManagerError("Dashboard is shutting down.")
+            self._pause.unlink(missing_ok=True)
+            self._wanted = True
+            self._failures = 0
+            self._retry_at = None
+            return self._start_child()
+
+    def _start_child(self) -> dict:
         self._reconcile()
         with self._lock:
             if self._status in ("starting", "running") or self._process is not None:
@@ -149,7 +239,7 @@ class Manager:
                 if not self._wait_until_healthy(base_url, credentials):
                     raise ManagerError(SERVER_DOWN_TEXT)
             self._set_detail("Starting the bot...")
-            if self._cancel_start:
+            if self._cancel_start or self._closing.is_set():
                 raise ManagerError("Start cancelled.")
             process = self._spawn()
         except ManagerError as exc:
@@ -164,12 +254,22 @@ class Manager:
             self._process = process
             self._pid = getattr(process, "pid", None)
             self._started_at = self._clock()
+            self._running_since = time.monotonic()
             self._status = "running"
             self._detail = ""
             self._exit_code = None
         return self.snapshot()
 
     def stop_bot(self) -> dict:
+        self._cancel_start = True
+        with self._lifecycle:
+            self._wanted = False
+            self._retry_at = None
+            self._pause.parent.mkdir(parents=True, exist_ok=True)
+            self._pause.touch(mode=0o600)
+            return self._stop_child()
+
+    def _stop_child(self) -> dict:
         self._cancel_start = True
         self._reconcile()
         with self._lock:
@@ -178,6 +278,9 @@ class Manager:
                 self._status = "stopping"
                 self._detail = "Stopping the bot..."
         if process is None:
+            with self._lock:
+                self._status = "stopped"
+                self._detail = "Manually paused. Click Start to resume." if self._pause.exists() else ""
             return self.snapshot()
         self._terminate(process)
         exit_code = self._poll(process)
@@ -193,8 +296,9 @@ class Manager:
         return self.snapshot()
 
     def restart_bot(self) -> dict:
-        self.stop_bot()
-        return self.start_bot()
+        with self._lifecycle:
+            self._stop_child()
+            return self.start_bot()
 
     def start_opencode(self) -> dict:
         values = self._values()
@@ -258,9 +362,13 @@ class Manager:
         return self.snapshot()
 
     def shutdown(self) -> None:
+        self._closing.set()
         self._cancel_start = True
         try:
-            self.stop_bot()
+            with self._lifecycle:
+                self._stop_child()
+            if self._worker is not None:
+                self._worker.join(timeout=3)
         except Exception:
             logger.exception("Could not stop the bot during shutdown")
 
@@ -362,6 +470,8 @@ class Manager:
         deadline = time.monotonic() + timeout
         attempts = max(1, int(timeout / step) + 1) if step > 0 else 1
         for _ in range(attempts):
+            if self._closing.is_set():
+                return False
             if check():
                 return True
             if time.monotonic() >= deadline:

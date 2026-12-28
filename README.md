@@ -417,3 +417,22 @@ use fakes) and does not require a real bot token.
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Background bot supervision
+
+On macOS, install the panel once with `ocv service install --port 8787`.
+The LaunchAgent runs at user login. Set OPENCODE_COMMAND to the full executable
+path if Homebrew is outside the LaunchAgent PATH. After a code update, run
+`ocv service restart` and check `ocv status` after startup.
+
+Settings → Advanced defaults to BOT_AUTO_START=true and BOT_AUTO_RESTART=true.
+The panel waits three seconds on launch, checks configuration, and uses the
+existing OpenCode health check and startup routine before launching the bot.
+Unexpected child exits and failed starts retry after BOT_RESTART_DELAY seconds
+(default 15, range 1–300), doubling to five minutes. Two minutes of stable
+runtime resets the delay. A running but unresponsive child is not detected.
+
+Dashboard Stop creates bot.paused in the panel configuration directory, even
+during retry backoff. Start or Restart clears the pause. Stopping the panel
+itself does not change this preference. Changing BOT_AUTO_START takes effect
+on the next panel launch. Use only one panel per configuration directory.

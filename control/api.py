@@ -280,6 +280,8 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        if isinstance(engine, Manager):
+            engine.supervise()
         try:
             yield
         finally:
@@ -488,9 +490,11 @@ def run(
 
     token = admin_token()
     if open_browser:
-        threading.Timer(
-            1.0, _open_browser, args=(f"{url}/?t={quote(token)}",), daemon=True
-        ).start()
+        timer = threading.Timer(
+            1.0, _open_browser, args=(f"{url}/?t={quote(token)}",)
+        )
+        timer.daemon = True
+        timer.start()
     import uvicorn
 
     logger.info("Serving the control panel on %s:%s", host, resolved)

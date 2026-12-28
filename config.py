@@ -193,3 +193,5 @@ def require_opencode_config() -> tuple[str, Path, str, float]:
 def ensure_dirs() -> None:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+
+SESSION_INBOX = _env("SESSION_INBOX", "false").strip().lower() == "true"

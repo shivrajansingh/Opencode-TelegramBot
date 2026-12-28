@@ -128,7 +128,7 @@ def test_status_json(monkeypatch, capsys):
 
     assert cli.main(["status", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload["bot"]["status"] == "running"
+    assert payload["bot"]["status"] == "unknown"
 
 
 def test_status_human_output(monkeypatch, capsys):
@@ -138,7 +138,7 @@ def test_status_human_output(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "opencode" in out and "running" in out
     assert "2.2.5" in out
-    assert "1m 05s" in out
+    assert "unknown" in out and "Cannot verify panel status" in out
 
 
 def test_logs_prints_tail(capsys):
@@ -216,3 +216,20 @@ def test_help_rejects_an_unknown_command(capsys):
     assert cli.main(["help", "nope"]) == 1
     err = capsys.readouterr().err
     assert "Unknown command: nope" in err
+
+
+def test_status_reads_live_panel(monkeypatch, capsys):
+    import httpx
+    real = httpx.Client
+    def reply(request):
+        assert request.url.host == "127.0.0.1" and request.url.port == 8788
+        if request.url.path == "/api/health":
+            assert "cookie" not in request.headers
+            return httpx.Response(200, json={"ok": True})
+        assert request.url.path == "/api/status"
+        assert request.headers["cookie"] == "ocv_token=fixture"
+        return httpx.Response(200, json=FakeManager.snapshot_value)
+    monkeypatch.setattr(cli.api, "admin_token", lambda **kw: "fixture")
+    monkeypatch.setattr(httpx, "Client", lambda **kw: real(transport=httpx.MockTransport(reply), **kw))
+    assert cli.main(["status", "--port", "8788", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["bot"]["pid"] == 42

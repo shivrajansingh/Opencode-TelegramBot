@@ -172,6 +172,15 @@ def _mcp_status_label(status) -> str:
     return "unknown"
 
 
+class TurnReply(str):
+    """Keep media tied to the same snapshot as the text, even during concurrent prompts."""
+    def __new__(cls, text, parts, message_ids=()):
+        result = super().__new__(cls, text)
+        result.parts = parts
+        result.message_ids = tuple(message_ids)
+        return result
+
+
 class OpenCodeClient:
     def __init__(
         self,
@@ -441,7 +450,7 @@ class OpenCodeClient:
         if agent and selection.get("agent") != agent:
             await self._switch_agent(session_id, agent)
 
-    async def _prompt(self, session_id: str, text: str) -> None:
+    async def _prompt(self, session_id: str, text: str) -> str | None:
         path = f"/api/session/{session_id}/prompt"
         async with self._http() as client:
             response = await client.post(
@@ -449,6 +458,12 @@ class OpenCodeClient:
             )
         if response.status_code >= 400:
             self._raise_for_status("POST", path, response)
+
+        if response.content:
+            body = self._data(response.json())
+            if isinstance(body, dict):
+                return body.get("messageID") or body.get("id")
+        return None
 
     async def _wait(self, session_id: str) -> None:
         path = f"/api/experimental/session/{session_id}/wait"
@@ -467,9 +482,25 @@ class OpenCodeClient:
         directory: str | Path | None = None,
     ) -> str:
         await self._ensure_selection(session_id, agent=agent, model=model)
-        await self._prompt(session_id, text)
+        before = {m.get("id") for m in await self.list_messages(session_id)}
+        prompt_id = await self._prompt(session_id, text)
         await self._wait(session_id)
-        return await self._latest_assistant_text(session_id)
+        messages = self._ordered(await self.list_messages(session_id))
+        users = [(i, m) for i, m in enumerate(messages) if m.get("type") == "user"]
+        matches = [i for i, m in users if prompt_id and m.get("id") == prompt_id]
+        if not matches:
+            matches = [i for i, m in users if m.get("id") not in before and m.get("text") == text]
+        if len(matches) != 1:
+            raise OpenCodeError("Cannot identify the submitted turn. Check Kitty before retrying.")
+        i = matches[0]
+        stop = next((j for j, _ in users if j > i), len(messages))
+        # Autonomous work after an idle boundary belongs to the watcher.
+        stop = next((j for j in range(i+1, stop) if messages[j].get("type") == "idle"), stop)
+        turn = messages[i+1:stop]
+        chunks = [s for m in turn for s in _assistant_text(m)]
+        parts = [p for m in turn for p in _assistant_parts(m)]
+        return TurnReply("\n".join(chunks).strip(), parts,
+                         [m["id"] for m in turn if m.get("id") and _assistant_text(m)])
 
     async def prompt_async(
         self, session_id: str, text: str, *, agent: str | None = None
@@ -499,9 +530,26 @@ class OpenCodeClient:
 
     # -- messages --------------------------------------------------------
 
+    async def watch_page(self, session_id, cursor=None, limit=25):
+        """Newest first. OpenCode cursors include the requested sort order."""
+        path = f"/api/session/{session_id}/message"
+        params = {"limit": str(limit)}
+        if cursor:
+            params["cursor"] = cursor
+        else:
+            params["order"] = "desc"
+        async with self._http() as client:
+            response = await client.get(self._url(path), params=params, timeout=10)
+        if response.status_code >= 400:
+            self._raise_for_status("GET", path, response)
+        body = response.json()
+        if not isinstance(body, dict) or not isinstance(body.get("data"), list):
+            raise OpenCodeError("Invalid history page")
+        return body["data"], (body.get("cursor") or {}).get("next")
+
     async def list_messages(self, session_id: str) -> list[dict]:
         path = f"/api/session/{session_id}/message"
-        params = {"limit": str(MESSAGE_LIST_LIMIT), "order": "asc"}
+        params = {"limit": str(MESSAGE_LIST_LIMIT), "order": "desc"}
         async with self._http() as client:
             response = await client.get(
                 self._url(path), params=params, timeout=self._timeout
@@ -515,7 +563,7 @@ class OpenCodeClient:
         data = self._data(body, [])
         if not isinstance(data, list):
             raise OpenCodeError("Message list response was not a JSON array.")
-        return data
+        return data[::-1]
 
     @staticmethod
     def _ordered(messages: list[dict]) -> list[dict]:
@@ -766,13 +814,13 @@ class OpenCodeClient:
             self._raise_for_status("POST", path, response)
 
     async def list_permissions(
-        self, *, directory: str | Path | None = None
+        self, *, directory: str | Path | None = None, unscoped: bool = False
     ) -> list[dict]:
         path = "/api/permission/request"
         async with self._http() as client:
             response = await client.get(
                 self._url(path),
-                params=self._location_params(directory),
+                params={} if unscoped else self._location_params(directory),
                 timeout=self._timeout,
             )
         if response.status_code >= 400:
@@ -788,12 +836,12 @@ class OpenCodeClient:
 
     # -- forms (the v2 question mechanism) --------------------------------
 
-    async def list_forms(self, *, directory: str | Path | None = None) -> list[dict]:
+    async def list_forms(self, *, directory: str | Path | None = None, unscoped: bool = False) -> list[dict]:
         path = "/api/form"
         async with self._http() as client:
             response = await client.get(
                 self._url(path),
-                params=self._location_params(directory),
+                params={} if unscoped else self._location_params(directory),
                 timeout=self._timeout,
             )
         if response.status_code >= 400:

@@ -23,6 +23,8 @@ from telegram.error import BadRequest, Forbidden
 from telegram.ext import ApplicationHandlerStop, ContextTypes
 
 import config
+from telegram_bot import watches
+from contextlib import AsyncExitStack
 import stt
 import tts
 from opencode_client import OpenCodeClient, OpenCodeError, PermissionRequest
@@ -191,6 +193,10 @@ HELP_TEXT = (
     "/new - start a fresh opencode session\n"
     "/stop - abort the running opencode task\n"
     "/models - choose the model opencode uses\n"
+    "/watch [session ID] - follow assistant updates\n"
+    "/unwatch [session ID] - pause updates\n"
+    "/watchlist - show subscriptions\n"
+    "/catchup [last] - check missed updates or replay latest answer\n"
     "/session - switch the active opencode session\n"
     "/workdir - browse and set the working directory\n"
     "/compact - compact the active session\n"
@@ -1210,6 +1216,7 @@ async def ensure_session(
     )
     if context is not None:
         request_event_refresh(context)
+        await watches.auto(context, telegram_id, client, str(session_id))
     return str(session_id)
 
 
@@ -1537,7 +1544,7 @@ async def _process_prompt(
     message = update.effective_message
     telegram_id = int(user_row["telegram_id"])
     lock = _lock_for(telegram_id)
-    async with lock:
+    async with lock, AsyncExitStack() as guard:
         server_row = _user_server(telegram_id)
         client = _client(context, server_row)
         server_id = int(server_row["id"]) if server_row is not None else None
@@ -1559,6 +1566,9 @@ async def _process_prompt(
             session_row = database.get_opencode_session(int(user_row["id"]))
             if session_row is not None and session_row["directory"]:
                 directory = str(session_row["directory"])
+            watcher = await watches.auto(context, telegram_id, client, session_id)
+            if watcher:
+                await guard.enter_async_context(watcher.locks[session_id])
             placeholder = await message.reply_text(WORKING_TEXT)
             mark_task_started(telegram_id, session_id, prompt)
             try:
@@ -1589,19 +1599,26 @@ async def _process_prompt(
             telegram_id=telegram_id,
             voice_mode=voice_mode,
         )
+        if watcher:
+            watcher.record_direct(session_id, getattr(reply_text, "message_ids", ()))
+            await guard.aclose()
+            watcher.wake.set()
         try:
-            parts = await client.get_turn_assistant_parts(
-                session_id, directory=directory
-            )
-            try:
-                diff_files = await client.get_session_diff(
+            if hasattr(reply_text, "parts"):
+                parts, diff_files = reply_text.parts, []
+            else:
+                parts = await client.get_turn_assistant_parts(
                     session_id, directory=directory
                 )
-            except Exception:
-                logger.exception(
-                    "Failed to fetch session diff for %s", session_id
-                )
-                diff_files = []
+                try:
+                    diff_files = await client.get_session_diff(
+                        session_id, directory=directory
+                    )
+                except Exception:
+                    logger.exception(
+                        "Failed to fetch session diff for %s", session_id
+                    )
+                    diff_files = []
             await _send_outbound_media(
                 message,
                 session_id=session_id,
@@ -1933,6 +1950,7 @@ async def _apply_workdir(
         user_id, str(session_id), directory, _server_id_for_client(client)
     )
     request_event_refresh(context)
+    await watches.auto(context, telegram_id, client, str(session_id))
     return None
 
 
@@ -2725,6 +2743,8 @@ async def reconcile_questions(application) -> None:
         base = _normalize_base_url(_row_get(row, "base_url") or default_base)
         by_base.setdefault(base, []).append(row)
     for base, rows in by_base.items():
+        if base == default_base and "inbox" in application.bot_data:
+            rows = [r for r in rows if int(r["telegram_id"]) != config.ADMIN_USER_ID]
         client = _client_for_base_url(application, base)
         session_ids = {str(row["session_id"]) for row in rows}
         directories = {str(row["directory"]) for row in rows if row["directory"]}
@@ -2800,6 +2820,14 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not text:
         return
     telegram_id = int(user_row["telegram_id"])
+    replied = getattr(message, "reply_to_message", None)
+    if replied and (getattr(replied, "text", "") or "").startswith("OpenCode inbox · "):
+        box = context.bot_data.get("inbox")
+        if box and box.private(update):
+            note = await box.act(replied.message_id, "text", text=text)
+            if note:
+                await message.reply_text(note)
+        return
     # A pending free-text question answer wins over a pending "/server add" URL.
     state = PENDING_QUESTIONS.get(telegram_id)
     if state is not None:
@@ -2927,6 +2955,7 @@ async def session_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         server_id,
     )
     await query.answer()
+    await watches.auto(context, int(row["telegram_id"]), client, value)
     try:
         await query.edit_message_text(
             SESSION_SWITCHED_TEXT.format(session_id=value), reply_markup=None
